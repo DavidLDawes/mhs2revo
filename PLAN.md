@@ -1,7 +1,7 @@
 # mhs2revo: status and plan
 
 `mhs2revo` will be an MHS-style MCP server for a Revopoint 3D scanner (binocular
-infrared structured-light camera, e.g. POP series), with turntable-driven multi-view
+infrared structured-light camera; the target is a **POP 2**), with turntable-driven multi-view
 scans. It follows `../mhs2core` in shape: stdio MCP, discovery / input / control /
 monitoring, safety gating, and honest scope (see `../mhs2core/MHS-PROPOSAL.md`).
 
@@ -18,7 +18,7 @@ use of them. None of it has been checked on hardware.
 | 2 | mhs2revo skeleton: package, `BridgeLink` transport, fake bridge, CI | Planned |
 | 3 | Discovery + input + camera control resources/tools | Planned |
 | 4 | Captures as jobs; result files and their manifest | Planned |
-| 5 | Turntable | **Blocked on a decision** (which turntable, see Q2) |
+| 5 | Turntable | **Open**: which turntable is still being checked (Q2). Work that doesn't depend on it goes ahead. |
 | 6 | Turntable scan job (N views, rotate, capture) | Planned, after 4 + 5 |
 | 7 | Multi-view merge to a single 3D object (optional extra) | Planned, experimental |
 | 8 | Hardware verification scripts, on the bench | Needs the camera |
@@ -104,9 +104,13 @@ subset it exposes in the GUI. It is a good default for "settings".
   **by value**, and `cameraGetFrame` takes a C++ reference. That's workable from `ctypes`
   but fragile. See the transport decision below.
 - The SDK has networking and log-server functions (`setSdkEnableNetworking`,
-  `setSdkLogServerInfo`, `setEnableNetworking`, `oss*` logging). Before anyone relies on
-  this, check with a packet capture whether it makes outbound connections, and turn off
-  networking for USB-only use if it can be.
+  `setSdkLogServerInfo`, `setEnableNetworking`, `oss*` logging). Whether it makes outbound
+  connections is unknown. No packet capture is needed to find out: once `revo-bridge`
+  exists, watch that one process's connections with Windows' built-in tools
+  (`Get-NetTCPConnection` / `Get-NetUDPEndpoint -OwningProcess <pid>`, or Resource
+  Monitor's Network tab) while it enumerates, connects to the POP 2 over USB, and
+  captures. Also try `setSdkEnableNetworking(false)` in USB mode and confirm the camera
+  still works. Part of item 8.
 - USB access needs `scripts/cs_uvc_config.sh` / udev rules on Linux and the RPC helper on
   macOS. Windows needs nothing extra.
 - Only one process can hold the camera (`CS_CONNECTED_BY_OTHER`). 3DViewer and mhs2revo
@@ -216,11 +220,13 @@ Running / Tests".
   `_read_program_file()`. No bare `open()` on anything an agent supplied.
 - `delete_scan(scan_id)`: gated, confirm pattern.
 
-### 5. Turntable (decision needed, Q2)
+### 5. Turntable (open, Q2)
 
-The SDK can't drive one, so the turntable is a separate device. Options:
+The SDK can't drive one, so the turntable is a separate device. Which one is still being
+checked; nothing below is decided. Items 1-4 and 7 don't depend on it, and C (manual)
+always works as a fallback. Options:
 
-- **A. A stepper turntable on grblHAL (recommended).** A rotary axis (e.g. `A`) on the
+- **A. A stepper turntable on grblHAL (preferred, if it fits).** A rotary axis (e.g. `A`) on the
   existing RP2040 controller. mhs2core derives its axes from the firmware's settings, so an
   `A` axis appears once the firmware is built with 4+ axes (the bench build's axis count
   needs checking). Limits, ownership and `emergency_stop` then apply to it unchanged.
@@ -254,12 +260,29 @@ server-side so it's atomic, cancellable, and recorded in one manifest.
 
 ### 7. Merge views into one object (optional, experimental)
 
-Per-view clouds -> one model: start from the turntable angle (rotation about a
-calibrated turntable axis), refine with ICP, then Poisson / ball-pivot meshing -> PLY /
-OBJ / STL. Probably Open3D as an optional extra (`pip install mhs2revo[merge]`), run as a
-job. Needs a one-time **turntable axis calibration** (scan a known target). Say plainly
-that this is ours, not Revo Scan's, and report fitness/RMSE per view so an agent can
-judge the quality.
+Turning N per-view scans into one mesh is a standard pipeline, and Open3D (an optional
+extra, `pip install mhs2revo[merge]`, run as a job) provides every step. The steps, with
+the hard part of each:
+
+| Step | What | Difficulty |
+|------|------|------------|
+| 1. Clean each view | Crop to the depth range / a box around the turntable, remove the turntable plane (RANSAC plane fit), drop outliers | Easy. The POP 2's depth range and ROI settings help at capture time |
+| 2. Coarse alignment | With a controlled turntable: rotate each view by its angle about the turntable axis. Without one: feature-based global registration (FPFH + RANSAC) | Easy **if the turntable axis is calibrated** (a one-time scan of a known target). Without a turntable it's the least reliable step |
+| 3. Fine alignment | ICP between neighbouring views | Easy for textured, non-symmetric objects. Spheres, cylinders and plain boxes let ICP slide |
+| 4. Close the loop | Pose-graph optimization so 360 degrees of small errors don't leave a seam | Moderate; Open3D has it, but it needs tuning |
+| 5. Fuse and mesh | Integrate the depth maps into a TSDF volume and extract the surface (a good fit, since we already have depth + intrinsics per view), or Poisson on the merged cloud | Easy to get a mesh; watertight and hole-free is harder |
+| 6. Colour / texture | Per-vertex colour from the RGB frames | Vertex colour is easy; a clean texture map is a project of its own |
+| 7. Export | PLY / OBJ / STL | Easy |
+
+Overall: a single-ring turntable scan of a well-behaved object is a few hundred lines of
+Python and days of work, most of it tuning on real scans. **The effort is in making it
+reliable**: the turntable-axis calibration, dark/shiny/symmetric objects, and the
+underside (flip the object, scan a second ring, register the two rings: noticeably
+harder). Expect it to be below Revo Scan's quality at first. Say plainly that this is
+ours, not Revo Scan's, and report fitness/RMSE per view so an agent can judge the result.
+
+Practical note: Open3D wheels lag new Python releases. This machine has Python 3.14, so
+check for a wheel first, or use a 3.12 venv for the merge extra.
 
 ### 8. Hardware verification
 
@@ -271,14 +294,16 @@ Results go back into this file.
 
 ## Open questions
 
-1. **Which camera model(s)?** (POP 2 / POP 3 / MINI / RANGE ...). Discovery is runtime, but
-   the lamp/laser mapping and the default settings differ by model.
-2. **Which turntable?** (A grblHAL stepper / B Revopoint's / C manual). This decides item 5.
+1. ~~Which camera model?~~ **POP 2** (2026-09-28). Discovery stays runtime, but defaults,
+   the lamp/laser checks and bench scripts target the POP 2 first.
+2. **Which turntable?** (A grblHAL stepper / B Revopoint's / C manual). Still being
+   checked; this decides item 5.
 3. Does the agent need the files themselves over MCP, or are paths on the host enough?
    (It affects the size limits in item 4.)
 4. Is the multi-view merge (item 7) wanted in mhs2revo, or is per-view PLY + manifest
    enough, with merging done elsewhere (Revo Scan, MeshLab, CloudCompare)?
-5. The SDK's network and log-server behavior: acceptable, or must it be shown off before use?
+5. The SDK's network and log-server behavior: checked in item 8 by watching the bridge
+   process's connections (no packet capture needed). Then decide whether it's acceptable.
 6. Licensing: 3DViewer is GPLv3, and the SDK binaries are Revopoint's. `revo-bridge` lives
    in the GPL fork; mhs2revo only talks to it over a pipe. Confirm that's the intended
    split.
