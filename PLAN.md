@@ -160,7 +160,7 @@ if that turns out to be the bigger problem.
 **Built 2026-09-28** (3DViewer PR #2, stacked on #1). It builds and passes its tests on
 Windows and Linux CI. **It hasn't been run against the POP 2 yet.** The protocol and
 command reference is in `../3DViewer/src/csbridge/README.md`, which mhs2revo's
-`bridge_link.py` codes against. What differs from the first sketch above:
+`bridge_link.py` codes against. Changes from the original plan for this item:
 
 - Lamps, laser and temperature are **properties** in the `get`/`set` allow-list
   (`led`, `led_ctrl`, `laser.on`, `laser.brightness`, `cpu_temperature`), not separate
