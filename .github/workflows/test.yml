@@ -1,0 +1,44 @@
+name: tests
+
+# No camera, no SDK: tests/ drives everything through the fake bridge
+# (mhs2revo/fake_bridge.py, run as a real subprocess), and the stdio smoke test runs
+# the server as an MCP client would, against the same fake. The real revo-bridge is
+# built and tested in the 3DViewer fork's CI; running it here would need its Qt
+# toolchain. A pass here says nothing about a real camera.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.10"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Unit and fake-bridge tests
+        run: pytest -v
+
+      - name: Stdio smoke test (fake bridge)
+        run: python scripts/smoke_test.py fake
+        env:
+          MHS_LOG_LEVEL: WARNING

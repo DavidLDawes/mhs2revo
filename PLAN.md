@@ -1,6 +1,6 @@
 # mhs2revo: status and plan
 
-`mhs2revo` will be an MHS-style MCP server for a Revopoint 3D scanner (binocular
+`mhs2revo` is an MHS-style MCP server for a Revopoint 3D scanner (binocular
 infrared structured-light camera; the target is a **POP 2**), with turntable-driven multi-view
 scans. It follows `../mhs2core` in shape: stdio MCP, discovery / input / control /
 monitoring, safety gating, and honest scope (see `../mhs2core/MHS-PROPOSAL.md`).
@@ -14,10 +14,10 @@ use of them. None of it has been checked on hardware.
 | # | Item | State |
 |---|------|-------|
 | 0 | 3DViewer fork builds (Win/Linux), hardware-free tests, CI | Done 2026-09-28 (see `../3DViewer/CLAUDE.md`) |
-| 1 | `revo-bridge`: C++ helper over the SDK, JSON lines on stdio | **Built, not yet run on a camera** (2026-09-28; 3DViewer PR #2) |
-| 2 | mhs2revo skeleton: package, `BridgeLink` transport, fake bridge, CI | Planned |
-| 3 | Discovery + input + camera control resources/tools | Planned |
-| 4 | Captures as jobs; result files and their manifest | Planned |
+| 1 | `revo-bridge`: C++ helper over the SDK, JSON lines on stdio | **Built, not yet run on a camera** (2026-09-28; 3DViewer PR #2, reaching `master` via PR #3) |
+| 2 | mhs2revo skeleton: package, `BridgeLink` transport, fake bridge, CI | **Done 2026-09-28**. Tested against the fake bridge and against the real bridge with no camera |
+| 3 | Discovery + input + camera control resources/tools | **Done 2026-09-28, not yet run on a camera** |
+| 4 | Captures; result files and their manifest | **Done 2026-09-28, not yet run on a camera** (capture is synchronous, not a job; see item 4) |
 | 5 | Turntable | **Open**: which turntable is still being checked (Q2). Work that doesn't depend on it goes ahead. |
 | 6 | Turntable scan job (N views, rotate, capture) | Planned, after 4 + 5 |
 | 7 | Multi-view merge to a single 3D object (optional extra) | Planned, experimental |
@@ -181,52 +181,47 @@ First bench session with the POP 2 (part of item 8): `list`, `connect`, `capabil
 `capture` with every output in both trigger modes, then the untested properties one at a
 time. Also watch the process's network connections during all of this (Q5).
 
-### 2. mhs2revo skeleton
+### 2-4. The server (done 2026-09-28)
 
-Mirror mhs2core's tooling: `pyproject.toml` (`mcp<2`, Python 3.10+), `mhs2revo/`
-package, `pytest`, `.github/workflows/test.yml`, `.gitattributes`, README "Setup /
-Running / Tests".
+What exists is described in `CLAUDE.md` (architecture) and `README.md` (resources, tools,
+configuration). How it has been checked:
 
-- `bridge_link.py`: the transport. An asyncio subprocess, one request in flight
-  (`_cmd_lock`), events routed to callbacks, restart with backoff if the helper dies,
-  same "consume your own reply" rule as `GrblLink`. Knows nothing about MCP.
-- `tests/fake_bridge.py`: a Python stand-in speaking the same protocol, with a synthetic
-  camera (canned capabilities, a generated depth plane, writing a small PLY). It lets the
-  whole server run in CI with no SDK and no camera, the same way mhs2core uses a mocked
-  transport. It never counts as a hardware pass.
-- `ownership.py`: reuse mhs2core's `ControlRegistry` design, copied not imported. There's
-  no shared package yet; revisit that once a second copy exists.
+- `pytest` (51 tests) covers `ScanStore` confinement and manifests, the capability
+  description, ownership, and `BridgeLink` against the fake bridge as a real subprocess:
+  framing, error replies, events, a crashing bridge, a hung request (timeout, then
+  restart), protocol mismatch, a missing executable. It also runs the whole server
+  through an in-memory MCP session: capture into scans, file resources, confinement,
+  gating (stop paths stay ungated), delete confirmation, unplug and replug, bridge
+  crash and reconnect, and graceful shutdown.
+- `scripts/smoke_test.py` drives the server over real stdio. It passes against the fake,
+  and **against the real revo-bridge with no camera attached** (startup, discovery, the
+  no-camera path, shutdown), which checks the Python <-> C++ framing for real.
+- CI runs both on Linux and Windows. Nothing has touched a camera.
 
-### 3. Discovery, input, control (resources and tools)
+Decisions and changes from the original plan:
 
-| MCP | What | From |
-|-----|------|------|
-| `device://{id}/info` | model, serial, firmware/algorithm version, SDK + bridge version, connection type | `CameraInfo`, `getSdkVersion` |
-| `device://{id}/capabilities` | streams + formats/resolutions/fps, each property with range/step/units, lamps/laser (marked "untested" until verified per model), trigger modes, turntable (if configured), result formats offered. Plus a generated plain-language `description`, as in mhs2core | `getStreamInfos`, `getPropertyRange`, `isStreamSupport` |
-| `device://{id}/settings` | current values of the curated parameter set | `getProperty` / `getPropertyExtension` |
-| `device://{id}/state` | connected / streaming / paused / capturing / scanning, trigger mode, CPU temperature, last error, active job. **Subscribable** (hot-plug + alarm events push updates) | bridge events + polling |
-| `device://{id}/errors` | the `ERROR_CODE` catalog with text | `getCameraErrorString` |
-| tools `acquire_control` / `release_control` | as mhs2core | - |
-| tool `set_property(name, value)` | gated; validated against the discovered range before sending | `setProperty*` |
-| tool `set_lamp(led, mode)` / `set_laser(on, brightness?)` | gated; says plainly if the model doesn't support it | LED/laser props |
-| tool `start_stream` / `stop_stream` | start gated; **stop never gated** | |
-| tool `restart_camera` | gated | `restart()` |
+- **`capture` is synchronous, not a job.** One capture is bounded (timeout <= 60 s, plus
+  a margin), so it returns its result directly. Jobs, with progress and cancel, arrive
+  with the multi-view scan (item 6), where they're needed.
+- **`.../state` is event-driven, not polled.** It is updated from tool replies, bridge
+  events (hot-plug, alarm) and bridge restarts. Nothing polls the camera, so there's no
+  live temperature in `state`; read `.../settings/cpu_temperature` for that.
+- **Automatic reconnect** at startup (`MHS_AUTO_CONNECT`), when a camera reappears, and
+  after a bridge restart. **Streams are not restarted automatically**, so an agent sees
+  `streaming: false` and decides for itself. `disconnect_camera` turns auto-reconnect off
+  until the next `connect_camera`.
+- **File access:** `.../files/{name}` returns facts (host path, sha256, and PLY point
+  count and bounding box); `.../content` returns the bytes only up to
+  `MHS_INLINE_MAX_BYTES` (4 MB by default). A full-resolution PLY is read from the host
+  path instead. This answers Q3 for now.
+- **The fake bridge ships in the package** (`MHS_REVO_BRIDGE=fake`), so the MCP surface
+  can be tried with no hardware. Everything it produces is marked SIMULATED.
+- Two bugs were found and fixed during the work. On shutdown the lifespan's close was
+  being cancelled, so the bridge was killed rather than told to stop streaming and
+  release the camera; it now runs under an anyio shield, and a test checks the bridge
+  exits 0. The other was unclosed pipe transports after a kill on Windows.
 
-### 4. Captures and results
-
-- `capture(outputs?, texture?, name?)`: gated. Returns a job id quickly; the job does
-  trigger -> frame -> files. Files go under `MHS_SCAN_DIR/<scan-id>/` with a
-  `manifest.json` (camera serial, settings snapshot, intrinsics/extrinsics, per-view
-  files, turntable angle if known, timestamps, errors).
-- `device://{id}/scans` (list), `device://{id}/scans/{scan_id}` (manifest + status),
-  `device://{id}/jobs/{job_id}` (progress). Long operations report progress via
-  `progressToken`, as `run_gcode_program` does.
-- **Getting files to the agent**: `device://{id}/scans/{scan_id}/files/{name}` returns
-  small files (manifest, previews) inline, and large ones (PLY can be tens of MB) as a path
-  + size + sha256 + summary (point count, bounding box) instead of a huge base64 blob.
-  Every file path is confined to `MHS_SCAN_DIR` exactly like mhs2core's
-  `_read_program_file()`. No bare `open()` on anything an agent supplied.
-- `delete_scan(scan_id)`: gated, confirm pattern.
+Still open here: `verified_on_hardware` is hard-coded `False` in the manifest until item 8.
 
 ### 5. Turntable (open, Q2)
 
@@ -306,8 +301,8 @@ Results go back into this file.
    the lamp/laser checks and bench scripts target the POP 2 first.
 2. **Which turntable?** (A grblHAL stepper / B Revopoint's / C manual). Still being
    checked; this decides item 5.
-3. Does the agent need the files themselves over MCP, or are paths on the host enough?
-   (It affects the size limits in item 4.)
+3. ~~Does the agent need the files over MCP, or are host paths enough?~~ Both for now:
+   bytes up to `MHS_INLINE_MAX_BYTES`, host paths for anything bigger (items 2-4).
 4. Is the multi-view merge (item 7) wanted in mhs2revo, or is per-view PLY + manifest
    enough, with merging done elsewhere (Revo Scan, MeshLab, CloudCompare)?
 5. The SDK's network and log-server behavior: checked in item 8 by watching the bridge
