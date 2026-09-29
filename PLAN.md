@@ -14,7 +14,7 @@ use of them. None of it has been checked on hardware.
 | # | Item | State |
 |---|------|-------|
 | 0 | 3DViewer fork builds (Win/Linux), hardware-free tests, CI | Done 2026-09-28 (see `../3DViewer/CLAUDE.md`) |
-| 1 | `revo-bridge`: C++ helper over the SDK, JSON lines on stdio | Planned |
+| 1 | `revo-bridge`: C++ helper over the SDK, JSON lines on stdio | **Built, not yet run on a camera** (2026-09-28; 3DViewer PR #2) |
 | 2 | mhs2revo skeleton: package, `BridgeLink` transport, fake bridge, CI | Planned |
 | 3 | Discovery + input + camera control resources/tools | Planned |
 | 4 | Captures as jobs; result files and their manifest | Planned |
@@ -157,21 +157,29 @@ if that turns out to be the bigger problem.
 
 ### 1. `revo-bridge` (3DViewer fork, `src/csbridge/`)
 
-A console program using the SDK C++ API directly (not `cscamera`, whose Qt threading and
-GUI-oriented state machine aren't needed). One JSON object per line in, one per line out,
-one request in flight, requests carry an `id`. Unsolicited `event` lines for hot-plug,
-alarms, and disconnects.
+**Built 2026-09-28** (3DViewer PR #2, stacked on #1). It builds and passes its tests on
+Windows and Linux CI. **It hasn't been run against the POP 2 yet.** The protocol and
+command reference is in `../3DViewer/src/csbridge/README.md`, which mhs2revo's
+`bridge_link.py` codes against. What differs from the first sketch above:
 
-Commands (first cut): `hello` (bridge + SDK version), `list`, `connect {serial?}`,
-`disconnect`, `info`, `capabilities` (stream infos, property ranges, supported
-streams, camera type), `get` / `set` (basic properties, plus an **allow-list** of
-extension properties with JSON <-> struct mapping for each), `trigger_mode`,
-`start_stream` / `stop_stream`, `capture {dir, name, outputs:[depth,ir,rgb,ply,mesh], texture}`
-(soft trigger, paired frame, write files, reply with paths + point count + timing),
-`lamp {led, mode}` / `laser {on, brightness}`, `temperature`, `restart`.
+- Lamps, laser and temperature are **properties** in the `get`/`set` allow-list
+  (`led`, `led_ctrl`, `laser.on`, `laser.brightness`, `cpu_temperature`), not separate
+  commands. Each property says whether 3DViewer itself uses it (`used_by_3dviewer`). The
+  LED, laser and fringe ones don't, so they are the first things to try on the bench.
+- `capture` has `fresh` (on by default): it clears the SDK's frame buffer before taking a
+  frame, so a capture right after a turntable move doesn't return a frame from before the
+  move. Whether that is enough on a POP 2 is a bench check.
+- No `mesh` output yet: the SDK's `PointcloudWithMesh` can be added if it turns out useful.
+- The bridge requires an absolute `dir` and a plain `name`, but **doesn't confine `dir`**.
+  mhs2revo must keep every path under `MHS_SCAN_DIR`.
+- Found in the SDK: a textured PLY drops points outside the RGB image (and its first
+  row/column), so it can have fewer points than an untextured one. Item 7 should merge
+  untextured clouds and color them separately, or accept the loss.
 
-Tests: protocol/JSON-mapping unit tests (no camera) in the fork's CTest, run by CI. A
-`--selftest` flag that runs `hello` + `list`, used by mhs2revo's CI too.
+First bench session with the POP 2 (part of item 8): `list`, `connect`, `capabilities`
+(record the real stream modes and property ranges here), then `start_stream`,
+`capture` with every output in both trigger modes, then the untested properties one at a
+time. Also watch the process's network connections during all of this (Q5).
 
 ### 2. mhs2revo skeleton
 
