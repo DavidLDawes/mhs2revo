@@ -1,0 +1,284 @@
+# mhs2revo: status and plan
+
+`mhs2revo` will be an MHS-style MCP server for a Revopoint 3D scanner (binocular
+infrared structured-light camera, e.g. POP series), with turntable-driven multi-view
+scans. It follows `../mhs2core` in shape: stdio MCP, discovery / input / control /
+monitoring, safety gating, and honest scope (see `../mhs2core/MHS-PROPOSAL.md`).
+
+This plan comes from reading the code only. **No camera or turntable has been available
+yet**, so everything below about device behavior comes from the SDK headers and 3DViewer's
+use of them. None of it has been checked on hardware.
+
+## Status
+
+| # | Item | State |
+|---|------|-------|
+| 0 | 3DViewer fork builds (Win/Linux), hardware-free tests, CI | Done 2026-09-28 (see `../3DViewer/CLAUDE.md`) |
+| 1 | `revo-bridge`: C++ helper over the SDK, JSON lines on stdio | Planned |
+| 2 | mhs2revo skeleton: package, `BridgeLink` transport, fake bridge, CI | Planned |
+| 3 | Discovery + input + camera control resources/tools | Planned |
+| 4 | Captures as jobs; result files and their manifest | Planned |
+| 5 | Turntable | **Blocked on a decision** (which turntable, see Q2) |
+| 6 | Turntable scan job (N views, rotate, capture) | Planned, after 4 + 5 |
+| 7 | Multi-view merge to a single 3D object (optional extra) | Planned, experimental |
+| 8 | Hardware verification scripts, on the bench | Needs the camera |
+
+## What the source review found
+
+Sources: `../3DViewer` (fork of Revopoint/3DViewer 1.2.17) and its bundled closed-source
+SDK, `thirdparty/3DCamera` v3.2.23 (Windows x64, Linux x64, macOS x86_64).
+
+### a) Features we can report (discovery)
+
+Everything is discoverable from the SDK at runtime; nothing needs hard-coding per model:
+
+- **Enumeration / identity**: `ISystem::queryCameras()` -> `CameraInfo` (`name`, `serial`,
+  `uniqueId`, `firmwareVersion`, `algorithmVersion`); `getCameraTypeBySN()` ->
+  `CameraType` (HD, SURFACE, SENSE_PRO, POP_1/2/3, MINI(+no-RGB), RANGE, TRACER_P1/P2);
+  `getSdkVersion()`; connection status (`CS_IDLE`, `CS_CONNECTED_BY_SDK`,
+  `CS_CONNECTED_BY_OTHER`); USB vs network connection.
+- **Streams**: `isStreamSupport(DEPTH|RGB)` and `getStreamInfos()` -> the list of
+  (format, width, height, fps). Depth formats include `Z16`, `Z16Y8Y8` (depth + left/right
+  IR images), `PAIR` (raw left/right IR, the binocular pair), `XZ32`, `GRAY`. RGB is
+  `MJPG`/`RGB8`.
+- **Properties with ranges**: `getPropertyRange()` for gain, exposure, frame time, auto
+  exposure, white balance, focus (the `PROPERTY_TYPE` enum); extension properties
+  (`PROPERTY_TYPE_EXTENSION`) for depth range, depth scale, ROI, HDR mode/settings, trigger
+  mode, fringe pattern, fast scan mode, multi-frame fusion, background threshold, RGB
+  exposure time range, **CPU temperature**, gyro support.
+- **Calibration**: depth/RGB intrinsics, extrinsics, distortion. These are needed to turn
+  depth into points and to texture them.
+
+3DViewer's own parameter list (`src/cscamera/include/cameraparaid.h`) is the curated
+subset it exposes in the GUI. It is a good default for "settings".
+
+### b) How we control it
+
+- Connect / disconnect / `restart()`; start / stop / pause / resume a stream at a chosen
+  `StreamInfo`.
+- **Triggering**: set `PROPERTY_EXT_TRIGGER_MODE` to `TRIGGER_MODE_SOFTWAER` and call
+  `softTrigger()`. Then `getPairedFrame()` (depth + RGB) or `getFrame()`. This is how
+  3DViewer's single-shot capture works. Hardware trigger in/out modes also exist.
+- Set basic properties (`setProperty`) and extension properties (`setPropertyExtension`),
+  e.g. exposure, gain, depth range, HDR.
+- **Lamps**: `PROPERTY_EXT_LED_ON_OFF`, `PROPERTY_EXT_LED_CTRL` (`LedCtrlParam`:
+  `IR_LED` / `RGB_LED` / `LASER_LED` x steady / blink / enable / disable),
+  `PROPERTY_EXT_LASER_ON_OFF`, `PROPERTY_EXT_LASER_BRIGHTNESS`. **3DViewer never calls
+  any of these**, so which models honor which ID is unknown until tried on the bench.
+- **Not in the SDK: the turntable.** Neither the SDK nor 3DViewer has any turntable,
+  motor or rotation control. See item 5.
+
+### c) How we check status
+
+- Hot-plug via `setCameraChangeCallback` (cameras added/removed) and alarms via
+  `setCameraAlarmCallback` (a JSON string; its schema isn't documented).
+- `ERROR_CODE` on every call (not found, not connected, busy, stream not started, frame
+  timeout, not supported, property get/set failed, HID errors). `getCameraErrorString()`
+  gives the text.
+- CPU temperature (`PROPERTY_EXT_CPU_TEMPRATRUE`). Frame timestamps. Per-frame
+  `ExtraInfo` (timestamp, gyro pose on models with an IMU).
+- 3DViewer adds its own state machine on top (`CAMERA_STATE` in `cstypes.h`: connecting,
+  connected, streaming, paused, restarting, ...). mhs2revo should keep an equivalent.
+
+### d) How we get results
+
+- Raw frames: depth (16-bit, scaled by `PROPERTY_EXT_DEPTH_SCALE` to mm), left/right IR,
+  RGB.
+- **Point cloud per shot**: header-only `cs::Pointcloud::generatePoints()` (depth +
+  intrinsics, optionally RGB intrinsics/extrinsics for texture) then `exportToFile()` ->
+  **PLY** (ascii or binary, xyz + normals, optional RGB). This is exactly what 3DViewer
+  saves. `PointcloudWithMesh` can also write a single-view mesh PLY; 3DViewer doesn't use it.
+- 3DViewer's capture tool saves depth/RGB as PNG (16-bit depth) or raw, plus PLY, and can
+  bundle a capture as a `.zip` with `CaptureParameters.yaml` (intrinsics etc.) that
+  `FormatConverter` re-exports later.
+- **What does not exist**: registration of multiple views into one model, meshing into a
+  watertight object, OBJ/STL export. The "3D object file" Revo Scan produces comes from
+  Revopoint's closed desktop app, not this SDK. mhs2revo would have to build that itself
+  (item 7).
+
+### Other things worth knowing
+
+- The SDK also has a C API (`h/*.h`, exported from the same library: `createSystem`,
+  `systemConnectCamera`, `cameraGetFrame`, `cameraSoftwareTrigger`,
+  `cameraSetPropertyExtension`, ...). But `PropertyExtension` is a large packed union passed
+  **by value**, and `cameraGetFrame` takes a C++ reference. That's workable from `ctypes`
+  but fragile. See the transport decision below.
+- The SDK has networking and log-server functions (`setSdkEnableNetworking`,
+  `setSdkLogServerInfo`, `setEnableNetworking`, `oss*` logging). Before anyone relies on
+  this, check with a packet capture whether it makes outbound connections, and turn off
+  networking for USB-only use if it can be.
+- USB access needs `scripts/cs_uvc_config.sh` / udev rules on Linux and the RPC helper on
+  macOS. Windows needs nothing extra.
+- Only one process can hold the camera (`CS_CONNECTED_BY_OTHER`). 3DViewer and mhs2revo
+  can't both be connected at once.
+
+## Architecture
+
+```
+AI agent (MCP client)
+     |  MCP over stdio
+     v
+mhs2revo (Python, mcp<2)        discovery · input · control · monitoring
+     |   ownership, confirmations, file confinement, jobs
+     |  JSON lines over a subprocess's stdin/stdout
+     v
+revo-bridge (C++, built in the 3DViewer fork)
+     |  3DCamera SDK (C++ API) + header-only Processing.hpp
+     v
+Revopoint camera (USB or Wi-Fi)
+
+turntable: see item 5 (not reachable through the SDK)
+```
+
+**Decision (recommended): a small C++ helper process rather than `ctypes`.** Reasons:
+
+- The SDK is C++-first. The C API passes a big packed union by value, and getting its
+  layout wrong corrupts memory silently. A C++ helper compiles against the real headers,
+  so the compiler owns the ABI.
+- Point cloud generation and PLY/mesh export are header-only C++ (`Processing.hpp`). The
+  helper gets them for free; `ctypes` can't call them.
+- It gives the same shape as mhs2core: Python owns MCP and policy, and a line protocol
+  crosses a process boundary (serial there, a pipe here). If the SDK crashes or hangs, it
+  takes down the helper, not the MCP server, which can restart it (like `GrblLink`'s
+  reconnect).
+- It keeps the GPL 3DViewer code, the closed SDK binaries, and mhs2revo apart at a process
+  boundary. The helper lives in the 3DViewer fork, next to the SDK and CMake it needs
+  (`src/csbridge/`, its own target, no GUI dependency). The fork's CI already builds on
+  Linux and Windows.
+
+Cost: a second language and build for mhs2revo users. The `ctypes` path stays the fallback
+if that turns out to be the bigger problem.
+
+## Plan
+
+### 1. `revo-bridge` (3DViewer fork, `src/csbridge/`)
+
+A console program using the SDK C++ API directly (not `cscamera`, whose Qt threading and
+GUI-oriented state machine aren't needed). One JSON object per line in, one per line out,
+one request in flight, requests carry an `id`. Unsolicited `event` lines for hot-plug,
+alarms, and disconnects.
+
+Commands (first cut): `hello` (bridge + SDK version), `list`, `connect {serial?}`,
+`disconnect`, `info`, `capabilities` (stream infos, property ranges, supported
+streams, camera type), `get` / `set` (basic properties, plus an **allow-list** of
+extension properties with JSON <-> struct mapping for each), `trigger_mode`,
+`start_stream` / `stop_stream`, `capture {dir, name, outputs:[depth,ir,rgb,ply,mesh], texture}`
+(soft trigger, paired frame, write files, reply with paths + point count + timing),
+`lamp {led, mode}` / `laser {on, brightness}`, `temperature`, `restart`.
+
+Tests: protocol/JSON-mapping unit tests (no camera) in the fork's CTest, run by CI. A
+`--selftest` flag that runs `hello` + `list`, used by mhs2revo's CI too.
+
+### 2. mhs2revo skeleton
+
+Mirror mhs2core's tooling: `pyproject.toml` (`mcp<2`, Python 3.10+), `mhs2revo/`
+package, `pytest`, `.github/workflows/test.yml`, `.gitattributes`, README "Setup /
+Running / Tests".
+
+- `bridge_link.py`: the transport. An asyncio subprocess, one request in flight
+  (`_cmd_lock`), events routed to callbacks, restart with backoff if the helper dies,
+  same "consume your own reply" rule as `GrblLink`. Knows nothing about MCP.
+- `tests/fake_bridge.py`: a Python stand-in speaking the same protocol, with a synthetic
+  camera (canned capabilities, a generated depth plane, writing a small PLY). It lets the
+  whole server run in CI with no SDK and no camera, the same way mhs2core uses a mocked
+  transport. It never counts as a hardware pass.
+- `ownership.py`: reuse mhs2core's `ControlRegistry` design, copied not imported. There's
+  no shared package yet; revisit that once a second copy exists.
+
+### 3. Discovery, input, control (resources and tools)
+
+| MCP | What | From |
+|-----|------|------|
+| `device://{id}/info` | model, serial, firmware/algorithm version, SDK + bridge version, connection type | `CameraInfo`, `getSdkVersion` |
+| `device://{id}/capabilities` | streams + formats/resolutions/fps, each property with range/step/units, lamps/laser (marked "untested" until verified per model), trigger modes, turntable (if configured), result formats offered. Plus a generated plain-language `description`, as in mhs2core | `getStreamInfos`, `getPropertyRange`, `isStreamSupport` |
+| `device://{id}/settings` | current values of the curated parameter set | `getProperty` / `getPropertyExtension` |
+| `device://{id}/state` | connected / streaming / paused / capturing / scanning, trigger mode, CPU temperature, last error, active job. **Subscribable** (hot-plug + alarm events push updates) | bridge events + polling |
+| `device://{id}/errors` | the `ERROR_CODE` catalog with text | `getCameraErrorString` |
+| tools `acquire_control` / `release_control` | as mhs2core | - |
+| tool `set_property(name, value)` | gated; validated against the discovered range before sending | `setProperty*` |
+| tool `set_lamp(led, mode)` / `set_laser(on, brightness?)` | gated; says plainly if the model doesn't support it | LED/laser props |
+| tool `start_stream` / `stop_stream` | start gated; **stop never gated** | |
+| tool `restart_camera` | gated | `restart()` |
+
+### 4. Captures and results
+
+- `capture(outputs?, texture?, name?)`: gated. Returns a job id quickly; the job does
+  trigger -> frame -> files. Files go under `MHS_SCAN_DIR/<scan-id>/` with a
+  `manifest.json` (camera serial, settings snapshot, intrinsics/extrinsics, per-view
+  files, turntable angle if known, timestamps, errors).
+- `device://{id}/scans` (list), `device://{id}/scans/{scan_id}` (manifest + status),
+  `device://{id}/jobs/{job_id}` (progress). Long operations report progress via
+  `progressToken`, as `run_gcode_program` does.
+- **Getting files to the agent**: `device://{id}/scans/{scan_id}/files/{name}` returns
+  small files (manifest, previews) inline, and large ones (PLY can be tens of MB) as a path
+  + size + sha256 + summary (point count, bounding box) instead of a huge base64 blob.
+  Every file path is confined to `MHS_SCAN_DIR` exactly like mhs2core's
+  `_read_program_file()`. No bare `open()` on anything an agent supplied.
+- `delete_scan(scan_id)`: gated, confirm pattern.
+
+### 5. Turntable (decision needed, Q2)
+
+The SDK can't drive one, so the turntable is a separate device. Options:
+
+- **A. A stepper turntable on grblHAL (recommended).** A rotary axis (e.g. `A`) on the
+  existing RP2040 controller. mhs2core derives its axes from the firmware's settings, so an
+  `A` axis appears once the firmware is built with 4+ axes (the bench build's axis count
+  needs checking). Limits, ownership and `emergency_stop` then apply to it unchanged.
+  mhs2revo drives it by being an **MCP client of mhs2core** (spawn it over stdio, call
+  `move_axis`, wait for Idle on `.../state`). No new motion code, and no second copy of
+  the safety rules.
+- **B. Revopoint's own turntable.** As far as this code shows it is controlled from Revo
+  Scan / the phone app, probably over Bluetooth. Its protocol isn't in anything reviewed
+  here, so this would mean reverse engineering. Not recommended unless it's the hardware
+  on hand.
+- **C. Manual / free-running turntable.** No control; the agent or operator rotates, and
+  angles come from the operator or from registration alone. Works with no extra
+  hardware, but gives the weakest merge.
+
+Whatever is chosen, mhs2revo sees it through one small `Turntable` interface
+(`rotate_to(deg)`, `stop()`, `state()`). That's deliberate, because there are two real
+implementations at once (A or B, and C), which is the bar mhs2core's PLAN sets for
+adding an abstraction.
+
+### 6. Turntable scan job
+
+`scan_turntable(views=N, step_deg=360/N, outputs, merge?)`: gated. Above a threshold of
+views it needs `confirm=True` (mhs2core's plain-argument confirmation, not elicitation).
+The loop: rotate -> wait settled -> capture -> record angle, with progress per view. It
+returns a job. `cancel_job` is never gated: it stops the turntable and stops streaming.
+It is not an E-stop and is not described as one.
+
+Before item 6, an agent can already do this by hand with both MCP servers (mhs2core
+rotates, mhs2revo captures and records the angle it's given). Item 6 moves that loop
+server-side so it's atomic, cancellable, and recorded in one manifest.
+
+### 7. Merge views into one object (optional, experimental)
+
+Per-view clouds -> one model: start from the turntable angle (rotation about a
+calibrated turntable axis), refine with ICP, then Poisson / ball-pivot meshing -> PLY /
+OBJ / STL. Probably Open3D as an optional extra (`pip install mhs2revo[merge]`), run as a
+job. Needs a one-time **turntable axis calibration** (scan a known target). Say plainly
+that this is ours, not Revo Scan's, and report fitness/RMSE per view so an agent can
+judge the quality.
+
+### 8. Hardware verification
+
+Scripts under `scripts/` that drive the server as a real MCP client (as mhs2core's do),
+exit non-zero on failure, and leave the camera stopped and the turntable idle. First:
+`smoke` (list, connect, info, capabilities, one capture, PLY sanity), `lamps` (try each
+LED/laser ID and record what the model actually does), `scan` (4-view turntable scan).
+Results go back into this file.
+
+## Open questions
+
+1. **Which camera model(s)?** (POP 2 / POP 3 / MINI / RANGE ...). Discovery is runtime, but
+   the lamp/laser mapping and the default settings differ by model.
+2. **Which turntable?** (A grblHAL stepper / B Revopoint's / C manual). This decides item 5.
+3. Does the agent need the files themselves over MCP, or are paths on the host enough?
+   (It affects the size limits in item 4.)
+4. Is the multi-view merge (item 7) wanted in mhs2revo, or is per-view PLY + manifest
+   enough, with merging done elsewhere (Revo Scan, MeshLab, CloudCompare)?
+5. The SDK's network and log-server behavior: acceptable, or must it be shown off before use?
+6. Licensing: 3DViewer is GPLv3, and the SDK binaries are Revopoint's. `revo-bridge` lives
+   in the GPL fork; mhs2revo only talks to it over a pipe. Confirm that's the intended
+   split.
