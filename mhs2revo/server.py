@@ -29,6 +29,7 @@ module's logic, not the camera's behavior.
 from __future__ import annotations
 
 import collections
+import re
 import logging
 import os
 import secrets
@@ -54,6 +55,19 @@ from .scans import ScanError, ScanStore
 logger = logging.getLogger("mhs2revo")
 
 DEVICE_ID = os.environ.get("MHS_DEVICE_ID", "revo1")
+
+# Same rule as mhs2core's ports.DEVICE_ID_RE (ids appear in device://<id>/... URIs; see
+# Controller/bench/README.md): lowercase letters, digits and '-', not at either end.
+DEVICE_ID_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def validate_device_id(device_id: str) -> str:
+    if not isinstance(device_id, str) or not DEVICE_ID_RE.match(device_id):
+        raise ValueError(
+            f"invalid device id {device_id!r}: use lowercase letters, digits and '-' "
+            "(not at the start or end), e.g. '3d-camera'"
+        )
+    return device_id
 STATE_URI = f"device://{DEVICE_ID}/state"
 
 TURNTABLE_STATUS = (
@@ -223,6 +237,7 @@ async def _connect(app: AppContext, serial: str | None) -> dict:
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     global _app
+    validate_device_id(DEVICE_ID)
     config = Config.from_env()
     _control.timeout_s = config.claim_timeout_s
     store = ScanStore.open(config.scan_dir) if config.scan_dir else None
