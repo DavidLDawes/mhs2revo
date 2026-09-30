@@ -63,7 +63,9 @@ With `MHS_REVO_BRIDGE=fake`, the built-in fake camera is used instead. It's usef
 trying the MCP surface with no hardware, and everything the server reports is then
 marked SIMULATED.
 
-Other settings: `MHS_DEVICE_ID`, `MHS_CAMERA_SERIAL` (if several cameras are attached),
+`MHS_DEVICE_ID` (default `revo1`; on this bench `3d-camera`) must be lowercase letters, digits and `-`, the same rule as mhs2core, since ids appear in `device://<id>/...` URIs. The server refuses to start otherwise.
+
+Other settings: `MHS_CAMERA_SERIAL` (if several cameras are attached),
 `MHS_AUTO_CONNECT` (default on), `MHS_CLAIM_TIMEOUT_S`, `MHS_INLINE_MAX_BYTES`,
 `MHS_REVO_BRIDGE_ARGS`, `MHS_LOG_LEVEL`. They're documented at the top of
 `mhs2revo/server.py`.

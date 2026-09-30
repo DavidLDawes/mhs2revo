@@ -266,3 +266,29 @@ async def test_errors_catalog_and_wrong_device(tmp_path, monkeypatch):
         assert "CAMERA_IN_USE" in await read(s, f"{DEV}/errors")
         with pytest.raises(Exception, match="unknown device"):
             await read(s, "device://other/state")
+
+
+@pytest.mark.parametrize("good", ["3d-camera", "revo1", "cnc-2"])
+def test_valid_device_ids(good):
+    assert server.validate_device_id(good) == good
+
+
+@pytest.mark.parametrize("bad", ["3D-Camera", "3d camera", "-cam", "cam-", "cam_1", ""])
+def test_invalid_device_ids_are_refused(bad):
+    with pytest.raises(ValueError, match="invalid device id"):
+        server.validate_device_id(bad)
+
+
+async def test_server_refuses_to_start_with_a_bad_device_id(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "DEVICE_ID", "3D Camera")
+
+    def messages(exc):
+        yield str(exc)
+        for sub in getattr(exc, "exceptions", ()):
+            yield from messages(sub)
+
+    with pytest.raises(BaseException) as e:
+        async with connected(tmp_path, monkeypatch):
+            pass
+    # the in-memory session wraps the lifespan's error in an ExceptionGroup
+    assert any("invalid device id" in m for m in messages(e.value))
