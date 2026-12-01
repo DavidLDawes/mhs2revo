@@ -17,6 +17,28 @@ yet.** The turntable and merging views into one object are not built yet. See
 AI agent --MCP stdio--> mhs2revo (Python) --JSON lines--> revo-bridge (C++) --SDK--> camera
 ```
 
+## Build and test locally
+
+```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+pytest -v                          # unit tests, no camera or bridge needed
+python scripts/smoke_test.py fake  # end to end over MCP stdio, against a fake bridge
+```
+
+Using a real camera also needs revo-bridge, built from the 3DViewer fork (see Setup below).
+
+## CI
+
+GitHub Actions ([`.github/workflows/test.yml`](.github/workflows/test.yml)) runs on every
+push to `main`, every pull request, and on demand. A matrix runs the same job on Ubuntu
+with Python 3.10 and 3.12 and on Windows with Python 3.12, with fail-fast off so one
+failure doesn't hide the others. Each run installs the package, runs the unit and
+fake-bridge tests with pytest, then runs `scripts/smoke_test.py fake`, which drives the
+server the way a real MCP client does, over stdio. Nothing in CI needs the camera, the
+Revopoint SDK or revo-bridge.
+
 ## What it exposes
 
 Resources (`{id}` is `MHS_DEVICE_ID`, default `revo1`):
